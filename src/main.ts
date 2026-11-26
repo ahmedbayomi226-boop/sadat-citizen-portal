@@ -1,7 +1,7 @@
 import { createApp } from './app';
 import { makePool, migrate } from './db';
 (async () => {
-  const url = process.env.DATABASE_URL, secret = process.env.JWT_SECRET;
+  const e = process.env; const url = e.DATABASE_URL || (e.PGHOST && e.PGUSER && e.PGPASSWORD ? `postgresql://${encodeURIComponent(e.PGUSER)}:${encodeURIComponent(e.PGPASSWORD)}@${e.PGHOST}/${e.PGDATABASE ?? 'neondb'}?sslmode=require` : undefined), secret = process.env.JWT_SECRET;
   if (!url || !secret || secret.length < 32) throw new Error('DATABASE_URL and JWT_SECRET (32+ chars) are required');
   const pg = makePool(url); await migrate(pg);
   if (process.env.DEMO_SEED === '1' && process.env.ADMIN_PASSWORD && !(await pg.query('SELECT 1 FROM users LIMIT 1')).rowCount) {
