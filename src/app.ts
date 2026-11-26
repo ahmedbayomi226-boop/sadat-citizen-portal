@@ -6,7 +6,7 @@ import { Pool } from 'pg';
 import * as argon2 from 'argon2';
 import * as jwt from 'jsonwebtoken';
 import { can, Role } from './rbac';
-import { randomUUID, createHash } from 'crypto';
+import { randomUUID, createHash, randomInt } from 'crypto';
 import { mkdir, writeFile, readFile } from 'fs/promises';
 import { join } from 'path';
 
@@ -120,6 +120,17 @@ class StaffController {
     }
     await audit(this.pg, req.user.id, 'staff_updated', 'staff', id, { role: b.role, is_active: b.is_active }, req.ip);
     return { ok: true };
+  }
+  // Password reset is done by staff after confirming the citizen by phone call (no SMS). The temporary password is returned once to the staff member.
+  @Post('citizens/:id/reset-password') @Perm('citizens:reset') async resetPw(@Param('id') id: string, @Req() req: any) {
+    if (!/^[0-9a-f-]{36}$/.test(id)) throw new NotFoundException();
+    const u = (await this.pg.query(`SELECT id,phone_verified FROM users WHERE id=$1 AND type='citizen'`, [id])).rows[0];
+    if (!u) throw new NotFoundException();
+    if (!u.phone_verified) throw new BadRequestException('confirm the citizen phone by call first');
+    const alphabet = 'abcdefghjkmnpqrstuvwxyz23456789'; let temp = ''; for (let i = 0; i < 10; i++) temp += alphabet[randomInt(alphabet.length)];
+    await this.pg.query('UPDATE users SET password_hash=$2, token_version=token_version+1, failed_attempts=0, locked_until=NULL WHERE id=$1', [id, await argon2.hash(temp)]);
+    await audit(this.pg, req.user.id, 'citizen_password_reset_by_staff', 'citizen', id, {}, req.ip);
+    return { temp_password: temp };
   }
   @Post('citizens/:id/phone-verified') @Perm('calls:write') async verifyPhone(@Param('id') id: string, @Req() req: any) {
     const r = await this.pg.query(`UPDATE users SET phone_verified=true WHERE id=$1 AND type='citizen'`, [id]);
@@ -514,6 +525,17 @@ class StaffRequestsController {
     await this.visible(a.request_id, req.user);
     await audit(this.pg, req.user.id, 'attachment_viewed', 'attachment', id, {}, req.ip);
     res.set({ 'content-type': a.mime, 'content-disposition': 'attachment', 'x-content-type-options': 'nosniff' }).send(a.storage_key ? await readFile(join(this.cfg.storageDir!, a.storage_key)) : a.data);
+  }
+  @Get('workload') @Perm('requests:assign')
+  async workload(@Req() req: any) {
+    const sc = scopeSql(req.user, 1);
+    return (await this.pg.query(`SELECT u.id, u.full_name, sp.role,
+      count(r.id) FILTER (WHERE r.status NOT IN ('closed','rejected'))::int AS open,
+      count(r.id) FILTER (WHERE ${OVERDUE_SQL})::int AS overdue
+      FROM users u JOIN staff_profiles sp ON sp.user_id=u.id AND sp.role IN ('agent','area_supervisor','manager')
+      LEFT JOIN (SELECT r.* FROM requests r WHERE ${sc.sql}) r ON r.assigned_to=u.id
+      LEFT JOIN categories c ON c.id=r.category_id
+      WHERE u.is_active GROUP BY u.id,u.full_name,sp.role ORDER BY open DESC, u.full_name`, sc.params)).rows;
   }
   @Get('assignees') @Perm('requests:assign')
   async assignees() {
