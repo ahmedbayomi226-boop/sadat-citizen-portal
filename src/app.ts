@@ -276,7 +276,8 @@ async function changeStatus(pg: Pool, reqId: string, to: string, by: string, not
     if (!cur) throw new NotFoundException();
     if (!(TRANSITIONS[cur.status] ?? []).includes(to)) throw new BadRequestException(`transition ${cur.status} -> ${to} not allowed`);
     await c.query(`UPDATE requests SET status=$2, updated_at=now(), closed_at=CASE WHEN $2='closed' THEN now() ELSE NULL END,
-      close_reason=CASE WHEN $2='closed' THEN $3 ELSE NULL END, close_outcome=CASE WHEN $2='closed' THEN $4 ELSE NULL END WHERE id=$1`, [reqId, to, extra?.reason ?? null, extra?.outcome ?? null]);
+      close_reason=CASE WHEN $2='closed' THEN $3 ELSE NULL END, close_outcome=CASE WHEN $2='closed' THEN $4 ELSE NULL END,
+      rating=CASE WHEN $2='closed' THEN rating END, rating_comment=CASE WHEN $2='closed' THEN rating_comment END, rated_at=CASE WHEN $2='closed' THEN rated_at END WHERE id=$1`, [reqId, to, extra?.reason ?? null, extra?.outcome ?? null]);
     await c.query('INSERT INTO request_status_history(request_id,from_status,to_status,changed_by,note) VALUES($1,$2,$3,$4,$5)', [reqId, cur.status, to, by, note ?? null]);
     await notify(c, cur.citizen_id, reqId, 'status', `طلبك ${cur.ref_no}: ${STATUS_AR[to]}`);
     await c.query('COMMIT');
@@ -326,7 +327,17 @@ class CitizenRequestsController {
     const replies = (await this.pg.query(`SELECT a.full_name AS author_name, (rp.author_id=$2) AS mine, rp.body, rp.at FROM request_replies rp JOIN users a ON a.id=rp.author_id WHERE rp.request_id=$1 AND rp.visible_to_citizen ORDER BY rp.id`, [id, req.citizen.id])).rows
       .map((x: any) => ({ from: x.mine ? 'me' : 'staff', body: x.body, at: x.at }));
     const atts = (await this.pg.query('SELECT id,mime,size FROM attachments WHERE request_id=$1', [id])).rows;
-    return { id: r.id, ref_no: r.ref_no, title: r.title, description: r.description, status: r.status, status_ar: STATUS_AR[r.status], category_id: r.category_id, area_id: r.area_id, created_at: r.created_at, close_outcome: r.close_outcome, history: hist, replies, attachments: atts };
+    return { id: r.id, ref_no: r.ref_no, title: r.title, description: r.description, status: r.status, status_ar: STATUS_AR[r.status], category_id: r.category_id, area_id: r.area_id, created_at: r.created_at, close_outcome: r.close_outcome, rating: r.rating, rating_comment: r.rating_comment, history: hist, replies, attachments: atts };
+  }
+  @Post('requests/:id/rating')
+  async rate(@Param('id') id: string, @Body() b: any, @Req() req: any) {
+    const r = await this.own(id, req.citizen.id);
+    const n = Number(b?.rating); const comment = String(b?.comment ?? '').trim().slice(0, 500);
+    if (!Number.isInteger(n) || n < 1 || n > 5) throw new BadRequestException('rating 1-5');
+    if (r.status !== 'closed') throw new BadRequestException('rating allowed only after the request is closed');
+    if (r.rating) throw new BadRequestException('already rated');
+    await this.pg.query('UPDATE requests SET rating=$2, rating_comment=$3, rated_at=now() WHERE id=$1', [id, n, comment || null]);
+    return { ok: true };
   }
   @Post('requests/:id/replies')
   async reply(@Param('id') id: string, @Body() b: any, @Req() req: any) {
@@ -555,7 +566,14 @@ class ReportsController {
     const calls = (await this.pg.query(`SELECT cl.result AS key,count(*)::int n FROM call_logs cl JOIN requests r ON r.id=cl.request_id JOIN categories c ON c.id=r.category_id WHERE ${w.join(' AND ')} GROUP BY 1`, params)).rows;
     const attempts = (await this.pg.query(`SELECT count(*)::int calls, count(DISTINCT cl.request_id)::int requests FROM call_logs cl JOIN requests r ON r.id=cl.request_id JOIN categories c ON c.id=r.category_id WHERE ${w.join(' AND ')}`, params)).rows[0];
     const delayed = (await this.pg.query(`SELECT r.ref_no,r.title,r.status,r.created_at,(r.created_at + (c.sla_hours||' hours')::interval) AS due_at ${base} AND ${OVERDUE_SQL} ORDER BY r.created_at LIMIT 100`, params)).rows;
-    return { period: { from: q.from ?? null, to: q.to ?? null }, totals: times, by_status: await g('r.status'), by_category: await g('c.name_ar'), by_area: await g('a.name_ar', 'JOIN areas a ON a.id=r.area_id'),
+    const rt = (await this.pg.query(`SELECT count(r.rating)::int n, avg(r.rating)::numeric(10,2) AS avg FROM requests r JOIN categories c ON c.id=r.category_id WHERE ${w.join(' AND ')}`, params)).rows[0];
+    const rdist = (await this.pg.query(`SELECT r.rating AS key,count(*)::int n FROM requests r JOIN categories c ON c.id=r.category_id WHERE ${w.join(' AND ')} AND r.rating IS NOT NULL GROUP BY 1 ORDER BY 1`, params)).rows;
+    const sla = (await this.pg.query(`SELECT count(*) FILTER (WHERE r.closed_at IS NOT NULL)::int closed,
+      count(*) FILTER (WHERE r.closed_at IS NOT NULL AND r.closed_at <= r.created_at + (c.sla_hours||' hours')::interval)::int on_time
+      FROM requests r JOIN categories c ON c.id=r.category_id WHERE ${w.join(' AND ')}`, params)).rows[0];
+    const slaCat = (await this.pg.query(`SELECT c.name_ar AS key, count(*)::int n, count(*) FILTER (WHERE r.closed_at <= r.created_at + (c.sla_hours||' hours')::interval)::int on_time FROM requests r JOIN categories c ON c.id=r.category_id WHERE ${w.join(' AND ')} AND r.closed_at IS NOT NULL GROUP BY 1 ORDER BY 2 DESC`, params)).rows;
+    const byDay = (await this.pg.query(`SELECT to_char(r.created_at,'MM-DD') AS key,count(*)::int n FROM requests r JOIN categories c ON c.id=r.category_id WHERE ${w.join(' AND ')} AND r.created_at > now()-interval '14 days' GROUP BY 1 ORDER BY 1`, params)).rows;
+    return { period: { from: q.from ?? null, to: q.to ?? null }, totals: times, rating: { n: rt.n, avg: rt.avg, dist: rdist }, sla: { ...sla, by_category: slaCat }, by_day: byDay, by_status: await g('r.status'), by_category: await g('c.name_ar'), by_area: await g('a.name_ar', 'JOIN areas a ON a.id=r.area_id'),
       by_month: await g(`to_char(r.created_at,'YYYY-MM')`), calls: { by_result: calls, ...attempts }, overdue_requests: delayed,
       notes: { first_response: 'أول إجراء من موظف بعد الإنشاء', overdue: 'حسب مهلة كل تصنيف، المغلق لا يُحسب متأخرًا' } };
   }
