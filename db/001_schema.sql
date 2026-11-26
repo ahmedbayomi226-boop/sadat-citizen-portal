@@ -1,0 +1,25 @@
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+CREATE TABLE areas(id serial PRIMARY KEY,name_ar text NOT NULL,parent_id int REFERENCES areas(id),kind text NOT NULL CHECK(kind IN('district','neighborhood','village')),is_active bool NOT NULL DEFAULT true);
+CREATE TABLE categories(id serial PRIMARY KEY,name_ar text NOT NULL,is_active bool NOT NULL DEFAULT true,sla_hours int NOT NULL DEFAULT 72,default_priority text NOT NULL DEFAULT 'normal' CHECK(default_priority IN('low','normal','high','urgent')));
+CREATE TABLE users(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),type text NOT NULL CHECK(type IN('citizen','staff')),phone text UNIQUE,full_name text NOT NULL,area_id int REFERENCES areas(id),is_active bool NOT NULL DEFAULT true,created_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE staff_profiles(user_id uuid PRIMARY KEY REFERENCES users(id),role text NOT NULL CHECK(role IN('sysadmin','manager','area_supervisor','agent','report_reader')),email text UNIQUE NOT NULL,password_hash text NOT NULL,failed_attempts int NOT NULL DEFAULT 0,locked_until timestamptz,token_version int NOT NULL DEFAULT 0);
+CREATE TABLE staff_area_scope(staff_id uuid REFERENCES users(id),area_id int REFERENCES areas(id),PRIMARY KEY(staff_id,area_id));
+CREATE SEQUENCE request_ref_seq;
+CREATE TABLE requests(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),ref_no text UNIQUE NOT NULL DEFAULT ('SD-'||to_char(now(),'YYYY')||'-'||lpad(nextval('request_ref_seq')::text,6,'0')),citizen_id uuid NOT NULL REFERENCES users(id),category_id int NOT NULL REFERENCES categories(id),area_id int NOT NULL REFERENCES areas(id),title text NOT NULL,description text NOT NULL,priority text NOT NULL DEFAULT 'normal',status text NOT NULL DEFAULT 'new',assigned_to uuid REFERENCES users(id),created_at timestamptz NOT NULL DEFAULT now(),updated_at timestamptz NOT NULL DEFAULT now(),closed_at timestamptz,close_reason text,close_outcome text);
+CREATE TABLE request_status_history(id bigserial PRIMARY KEY,request_id uuid NOT NULL REFERENCES requests(id),from_status text,to_status text NOT NULL,changed_by uuid,note text,at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE request_replies(id bigserial PRIMARY KEY,request_id uuid NOT NULL REFERENCES requests(id),author_id uuid NOT NULL REFERENCES users(id),visible_to_citizen bool NOT NULL DEFAULT true,body text NOT NULL,at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE attachments(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),request_id uuid NOT NULL REFERENCES requests(id),storage_key text NOT NULL,mime text NOT NULL,size int NOT NULL,checksum text,uploaded_by uuid REFERENCES users(id),scanned bool NOT NULL DEFAULT false);
+CREATE TABLE assignments(id bigserial PRIMARY KEY,request_id uuid NOT NULL REFERENCES requests(id),from_user uuid,to_user uuid NOT NULL,reason text,by uuid NOT NULL,at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE call_logs(id bigserial PRIMARY KEY,request_id uuid NOT NULL REFERENCES requests(id),staff_id uuid NOT NULL REFERENCES users(id),called_at timestamptz NOT NULL DEFAULT now(),result text NOT NULL CHECK(result IN('answered','no_answer','unavailable','callback','info_received','other')),note text,next_followup_at timestamptz);
+CREATE TABLE notifications(id bigserial PRIMARY KEY,user_id uuid NOT NULL REFERENCES users(id),request_id uuid REFERENCES requests(id),type text NOT NULL,body text NOT NULL,read_at timestamptz,at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE device_tokens(id bigserial PRIMARY KEY,user_id uuid NOT NULL REFERENCES users(id),token text NOT NULL,platform text NOT NULL,last_seen timestamptz NOT NULL DEFAULT now());
+CREATE TABLE otp_challenges(id bigserial PRIMARY KEY,phone text NOT NULL,code_hash text NOT NULL,expires_at timestamptz NOT NULL,attempts int NOT NULL DEFAULT 0,purpose text NOT NULL,used_at timestamptz);
+CREATE TABLE sessions(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),user_id uuid NOT NULL REFERENCES users(id),device_id text,refresh_hash text,created_at timestamptz NOT NULL DEFAULT now(),revoked_at timestamptz);
+CREATE TABLE audit_log(id bigserial PRIMARY KEY,actor_id uuid,action text NOT NULL,entity text,entity_id text,meta jsonb NOT NULL DEFAULT '{}',ip text,at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE settings(key text PRIMARY KEY,value jsonb NOT NULL);
+-- audit log is append-only
+CREATE FUNCTION audit_immutable() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'audit_log is append-only'; END $$ LANGUAGE plpgsql;
+CREATE TRIGGER audit_no_change BEFORE UPDATE OR DELETE ON audit_log FOR EACH ROW EXECUTE FUNCTION audit_immutable();
+CREATE TRIGGER audit_no_truncate BEFORE TRUNCATE ON audit_log FOR EACH STATEMENT EXECUTE FUNCTION audit_immutable();
+CREATE TRIGGER hist_no_change BEFORE UPDATE OR DELETE ON request_status_history FOR EACH ROW EXECUTE FUNCTION audit_immutable();
+CREATE INDEX ON requests(status);CREATE INDEX ON requests(area_id);CREATE INDEX ON requests(assigned_to);CREATE INDEX ON requests(citizen_id);
