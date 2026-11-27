@@ -432,7 +432,7 @@ class StaffRequestsController {
     }
     const lim = Math.min(+q.limit || 50, 200), off = Math.max(+q.offset || 0, 0);
     params.push(lim, off);
-    const rows = (await this.pg.query(`SELECT r.id,r.ref_no,r.title,r.status,r.priority,r.category_id,r.area_id,r.assigned_to,r.created_at,${OVERDUE_SQL} AS overdue,cu.full_name AS citizen_name,
+    const rows = (await this.pg.query(`SELECT r.id,r.ref_no,r.title,r.status,r.priority,r.category_id,r.area_id,r.assigned_to,r.duplicate_of,r.created_at,${OVERDUE_SQL} AS overdue,cu.full_name AS citizen_name,
       count(*) OVER () AS total FROM requests r JOIN categories c ON c.id=r.category_id JOIN users cu ON cu.id=r.citizen_id WHERE ${w.join(' AND ')} ORDER BY r.created_at DESC LIMIT $${params.length - 1} OFFSET $${params.length}`, params)).rows;
     return { total: rows[0] ? +rows[0].total : 0, rows: rows.map(({ total, ...x }: any) => x) };
   }
@@ -444,7 +444,7 @@ class StaffRequestsController {
     if (showPhone) await audit(this.pg, req.user.id, 'phone_viewed', 'request', r.id, {}, req.ip);
     const q = async (sql: string) => (await this.pg.query(sql, [id])).rows;
     return {
-      ...r, citizen: { name: cu.full_name, phone: showPhone ? cu.phone : null, phone_verified: cu.phone_verified },
+      ...r, duplicate_ref: r.duplicate_of ? (await this.pg.query('SELECT ref_no FROM requests WHERE id=$1', [r.duplicate_of])).rows[0]?.ref_no ?? null : null, citizen: { name: cu.full_name, phone: showPhone ? cu.phone : null, phone_verified: cu.phone_verified },
       history: await q('SELECT from_status,to_status,changed_by,note,at FROM request_status_history WHERE request_id=$1 ORDER BY id'),
       replies: await q('SELECT author_id,visible_to_citizen,body,at FROM request_replies WHERE request_id=$1 ORDER BY id'),
       assignments: await q('SELECT from_user,to_user,reason,by,at FROM assignments WHERE request_id=$1 ORDER BY id'),
@@ -486,6 +486,24 @@ class StaffRequestsController {
     if (to === 'waiting_info' || to === 'rejected') await this.pg.query('INSERT INTO request_replies(request_id,author_id,visible_to_citizen,body) VALUES($1,$2,true,$3)', [id, req.user.id, note]);
     await audit(this.pg, req.user.id, 'request_status', 'request', id, { to }, req.ip);
     return { ok: true };
+  }
+  @Post('requests/:id/duplicate') @Perm('requests:update')
+  async duplicate(@Param('id') id: string, @Body() b: any, @Req() req: any) {
+    const r = await this.visible(id, req.user);
+    if (b?.of === null || b?.of === '') {
+      await this.pg.query('UPDATE requests SET duplicate_of=NULL, updated_at=now() WHERE id=$1', [id]);
+      await audit(this.pg, req.user.id, 'request_duplicate_cleared', 'request', id, {}, req.ip); return { ok: true };
+    }
+    const ref = String(b?.of ?? '').trim().toUpperCase();
+    if (!/^SD-\d{4}-\d{6}$/.test(ref)) throw new BadRequestException('reference like SD-2026-000001 required');
+    const t = (await this.pg.query('SELECT id,ref_no,duplicate_of FROM requests WHERE ref_no=$1', [ref])).rows[0];
+    if (!t || t.id === r.id) throw new BadRequestException('target request not found or same request');
+    if (t.duplicate_of) throw new BadRequestException('target is itself a duplicate; use the original');
+    await this.visible(t.id, req.user); // staff must be allowed to see the target
+    await this.pg.query('UPDATE requests SET duplicate_of=$2, updated_at=now() WHERE id=$1', [id, t.id]);
+    await this.pg.query('INSERT INTO request_replies(request_id,author_id,visible_to_citizen,body) VALUES($1,$2,false,$3)', [id, req.user.id, 'تم تعليم الطلب كمكرر للطلب ' + t.ref_no]);
+    await audit(this.pg, req.user.id, 'request_marked_duplicate', 'request', id, { of: t.ref_no }, req.ip);
+    return { ok: true, of: t.ref_no };
   }
   @Post('requests/:id/priority') @Perm('requests:assign')
   async priority(@Param('id') id: string, @Body() b: any, @Req() req: any) {
